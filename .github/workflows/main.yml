@@ -1,0 +1,88 @@
+# Compila el mod automáticamente en GitHub cada vez que subís algo al repositorio.
+# Sirve si subís el .zip / .rar / .7z del mod tal cual, o la carpeta del proyecto descomprimida.
+# Cuando termina, el .jar queda para descargar en: pestaña Actions -> la ejecución -> "Artifacts" -> mechas-mod.
+name: Compilar mod
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compilar:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Buscar el proyecto (carpeta, .zip, .rar o .7z)
+        id: proyecto
+        shell: bash
+        run: |
+          set -euo pipefail
+          # el gradlew más cercano a la raíz es el del proyecto
+          encontrar() {
+            find "$1" -type f -name gradlew -not -path '*/.git/*' -not -path '*/build/*' -not -path '*/.gradle/*' \
+              | awk '{ print length($0) "\t" $0 }' | sort -n | awk -F'\t' 'NR == 1 { print $2 }'
+          }
+          gw="$(encontrar .)"
+          if [ -z "$gw" ]; then
+            mapfile -t archivos < <(find . -type f \( -iname '*.zip' -o -iname '*.rar' -o -iname '*.7z' \) -not -path './.git/*' | sort)
+            if [ "${#archivos[@]}" -eq 0 ]; then
+              echo "::warning::Todavía no hay nada para compilar: subí el .zip/.rar del mod (o la carpeta descomprimida) y se compila solo."
+              echo "encontrado=no" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            archivo="${archivos[0]}"
+            if [ "${#archivos[@]}" -gt 1 ]; then
+              echo "::warning::Hay ${#archivos[@]} archivos comprimidos en el repositorio; uso $archivo. Dejá uno solo."
+            fi
+            echo "Descomprimiendo $archivo ..."
+            destino="$RUNNER_TEMP/proyecto"
+            mkdir -p "$destino"
+            # unzip y 7z devuelven 1 cuando solo hay advertencias (pasa con zips hechos en Windows)
+            case "${archivo,,}" in
+              *.zip) unzip -q -o "$archivo" -d "$destino" || [ $? -eq 1 ] || 7z x -y -o"$destino" "$archivo" > /dev/null ;;
+              *) 7z x -y -o"$destino" "$archivo" > /dev/null || [ $? -eq 1 ] \
+                   || { sudo apt-get update -qq && sudo apt-get install -y -qq unar && unar -f -o "$destino" "$archivo"; } ;;
+            esac
+            gw="$(encontrar "$destino")"
+          fi
+          if [ -z "$gw" ]; then
+            echo "::error::En lo que subiste no está el proyecto del mod (falta el archivo 'gradlew')."
+            exit 1
+          fi
+          dir="$(cd "$(dirname "$gw")" && pwd)"
+          echo "Proyecto encontrado en: $dir"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          echo "encontrado=si" >> "$GITHUB_OUTPUT"
+
+      - name: Instalar Java 21
+        if: steps.proyecto.outputs.encontrado == 'si'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Preparar Gradle
+        if: steps.proyecto.outputs.encontrado == 'si'
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Compilar el mod
+        if: steps.proyecto.outputs.encontrado == 'si'
+        working-directory: ${{ steps.proyecto.outputs.dir }}
+        shell: bash
+        run: |
+          sed -i 's/\r$//' gradlew
+          chmod +x gradlew
+          ./gradlew build --no-daemon --stacktrace
+
+      - name: Subir el .jar
+        if: steps.proyecto.outputs.encontrado == 'si'
+        uses: actions/upload-artifact@v4
+        with:
+          name: mechas-mod
+          path: ${{ steps.proyecto.outputs.dir }}/build/libs/*.jar
+          if-no-files-found: error
